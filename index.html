@@ -962,6 +962,10 @@
           let currentWalletAddress = "";
           let buyPayTokens = [];
           let buyTokensKey = "";
+          let buyTokensStatus = "idle";
+          let buyTokensSecretSnapshot = "";
+          let buyTokensRequestId = 0;
+          let buyWalletHasLoaded = false;
           let payTokensDebounce = null;
           let pairedProbeDebounce = null;
           let pairedProbeKey = "";
@@ -3601,14 +3605,18 @@
                       required
                       ></sm-input>
                     <div class="flex flex-direction-column gap-0.5">
-                      <sm-chips id="buy_pay_token" onchange="validateBuyForm()">
-                      </sm-chips>
+                      <div class="flex flex-direction-column gap-0.5" style="padding: 0.75rem; border: 1px solid rgba(var(--text-color), 0.14); border-radius: 0.75rem;">
+                        <h4>Pay with</h4>
+                        <p class="text-small" style="color: rgba(var(--text-color), 0.7);">Choose the asset you want to spend.</p>
+                        <sm-chips id="buy_pay_token" multiline aria-label="Available payment assets" onchange="validateBuyForm()">
+                        </sm-chips>
+                      </div>
                       <div id="buy_tokens_loading" class="hidden" style="margin-top: 0.25rem;">
-                        <div class="flex align-center justify-center" style="width: 100%; padding: 0.5rem 0;">
+                        <div class="flex align-center justify-center" style="width: 100%; padding: 0.5rem 0; gap: 0.5rem;">
                           <sm-spinner></sm-spinner>
                         </div>
                       </div>
-                      <p class="text-small" style="margin-top: 0.25rem; color: rgba(var(--text-color), 0.7);">
+                      <p class="text-small" role="status" aria-live="polite" style="margin-top: 0.25rem; color: rgba(var(--text-color), 0.7);">
                         <span id="buy_tokens_hint">Enter your private key above to load your tokens.</span>
                       </p>
                       <p class="text-small" style="margin-top: 0.25rem; color: rgba(var(--text-color), 0.7);">
@@ -3624,6 +3632,7 @@
                         type="number"
                         step="0.000001"
                         min="0.000001"
+                        disabled
                         error-text="Enter a valid amount"
                         oninput="validateBuyForm()" 
                         animate
@@ -3639,9 +3648,9 @@
                         <span id="buy_sol_fiat" class="sol-value"></span>
                       </p>
                       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:0.25rem;">
-                        <button type="button" onclick="setBuyPercent(25)" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">25%</button>
-                        <button type="button" onclick="setBuyPercent(50)" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">50%</button>
-                        <button type="button" onclick="setMaxBuyAmount()" style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">MAX</button>
+                        <button id="buy_pay_25_button" type="button" onclick="setBuyPercent(25)" disabled style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">25%</button>
+                        <button id="buy_pay_50_button" type="button" onclick="setBuyPercent(50)" disabled style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">50%</button>
+                        <button id="buy_pay_max_button" type="button" onclick="setMaxBuyAmount()" disabled style="border:1px solid currentColor;background:transparent;color:inherit;border-radius:8px;padding:4px 14px;cursor:pointer;font-size:0.8rem;opacity:0.85;">MAX</button>
                       </div>
                     </div>
                   </div>
@@ -3703,9 +3712,12 @@
             }
           }));
         }
-        async function fetchAllUserTokens(userPublicKey) {
+        async function fetchAllUserTokens(userPublicKey, { strict = false } = {}) {
           const tokens = [];
-          const solLamports = await connection.getBalance(userPublicKey).catch(() => 0);
+          // Buy uses strict mode so an RPC failure is never presented as a genuine zero balance.
+          const solLamports = strict
+            ? await connection.getBalance(userPublicKey)
+            : await connection.getBalance(userPublicKey).catch(() => 0);
           const solUi = solLamports / solanaWeb3.LAMPORTS_PER_SOL;
           tokens.push({
             id: "SOL", mint: null, decimals: 9, uiAmount: solUi, uiAmountString: String(solUi),
@@ -3717,7 +3729,10 @@
               resp = await connection.getParsedTokenAccountsByOwner(userPublicKey, {
                 programId: new solanaWeb3.PublicKey(programId),
               });
-            } catch (e) { continue; }
+            } catch (e) {
+              if (strict) throw new Error(`Unable to read token balances from Solana: ${e.message || e}`);
+              continue;
+            }
             for (const { pubkey, account } of resp.value) {
               const info = account.data.parsed.info;
               const raw = BigInt(info.tokenAmount.amount);
@@ -3738,43 +3753,107 @@
           return tokens;
         }
 
-        async function refreshBuyPayTokens() {
+        function setBuyTokensStatus(status, message) {
+          buyTokensStatus = status;
+          const loader = getRef("buy_tokens_loading");
+          const hint = getRef("buy_tokens_hint");
+          if (loader) loader.classList.toggle("hidden", status !== "loading");
+          if (hint && message) hint.textContent = message;
+        }
+
+        function clearBuyPaymentAssets(message = "Enter your private key above to load your tokens.", status = "idle", { preserveAmount = false } = {}) {
+          buyTokensRequestId++;
+          buyPayTokens = [];
+          buyTokensKey = "";
+          pairedProbeKey = "";
+          const sel = getRef("buy_pay_token");
+          if (sel) {
+            sel.value = "";
+            sel.innerHTML = "";
+          }
+          const amount = getRef("buy_pay_amount");
+          if (amount && !preserveAmount) amount.value = "";
+          const balance = getRef("buy_token_balance");
+          if (balance) balance.textContent = "";
+          const fiat = getRef("buy_sol_fiat");
+          if (fiat) { fiat.textContent = ""; fiat.removeAttribute("data-sol"); }
+          setBuyTokensStatus(status, message);
+          updateBuyButtonState();
+        }
+
+        async function refreshBuyPayTokens(requestId = null, requestedSecret = null) {
           const sel = getRef("buy_pay_token");
           if (!sel) return;
-          const loader = getRef("buy_tokens_loading");
+          const secret = requestedSecret === null
+            ? getRef("buy_private_key_input").value.trim()
+            : requestedSecret;
+          if (!secret) {
+            buyTokensSecretSnapshot = "";
+            clearBuyPaymentAssets("Enter your private key above to load your tokens.", "idle");
+            return;
+          }
+          if (requestId === null) requestId = ++buyTokensRequestId;
+          if (requestId !== buyTokensRequestId || secret !== buyTokensSecretSnapshot) return;
+          if (buyTokensStatus === "ready" && buyTokensKey) {
+            updateBuyButtonState();
+            return;
+          }
+
+          setBuyTokensStatus("loading", "Loading available payment assets...");
+          let kp;
           try {
-            const secret = getRef("buy_private_key_input").value.trim();
-            if (!secret) {
-              const buyHintEmpty = getRef("buy_tokens_hint");
-              if (buyHintEmpty) buyHintEmpty.closest("p").classList.remove("hidden");
-              return;
+            kp = solanaWeb3.Keypair.fromSecretKey(floSolana.solanaPrivateKey2UsableInCode(secret));
+          } catch (e) {
+            if (requestId === buyTokensRequestId) {
+              clearBuyPaymentAssets("Invalid private key. Check it and try again.", "invalid");
+              buyTokensSecretSnapshot = secret;
             }
-            const kp = solanaWeb3.Keypair.fromSecretKey(floSolana.solanaPrivateKey2UsableInCode(secret));
-            const addr = kp.publicKey.toBase58();
-            if (addr === buyTokensKey && buyPayTokens.length) { updateBuyButtonState(); return; }
-            if (loader) loader.classList.remove("hidden");
-            const tokens = await fetchAllUserTokens(kp.publicKey);
+            return;
+          }
+
+          const addr = kp.publicKey.toBase58();
+          try {
+            const tokens = await fetchAllUserTokens(kp.publicKey, { strict: true });
             await resolveTokenSymbols(tokens);
-            let kpNow = null;
-            try {
-              kpNow = solanaWeb3.Keypair.fromSecretKey(floSolana.solanaPrivateKey2UsableInCode(getRef("buy_private_key_input").value.trim()));
-            } catch {}
-            if (!kpNow || kpNow.publicKey.toBase58() !== addr) return;
-            buyPayTokens = tokens;
+            const currentSecret = getRef("buy_private_key_input").value.trim();
+            if (requestId !== buyTokensRequestId || currentSecret !== secret || secret !== buyTokensSecretSnapshot) return;
+
+            // Only positive-balance assets are eligible for payment selection.
+            buyWalletHasLoaded = true;
+            buyPayTokens = tokens.filter((token) => token.raw > 0n);
             buyTokensKey = addr;
             pairedProbeKey = "";
-            sel.innerHTML = buyPayTokens.map((t) =>
-              `<sm-chip value="${t.id}">${t.symbol}</sm-chip>`
-            ).join("");
-            const buyHintDone = getRef("buy_tokens_hint");
-            if (buyHintDone) buyHintDone.closest("p").classList.add("hidden");
+            sel.value = "";
+            sel.innerHTML = "";
+            for (const token of buyPayTokens) {
+              const chip = document.createElement("sm-chip");
+              chip.setAttribute("value", token.id);
+              chip.textContent = token.symbol;
+              sel.appendChild(chip);
+            }
+
+            if (buyPayTokens.length === 0) {
+              setBuyTokensStatus("empty", "No payment assets with a positive balance were found. Add SOL or a supported token to continue.");
+            } else if (buyPayTokens.length === 1) {
+              // sm-chips updates assignedElements on slotchange; wait for that before setting value.
+              // The component handles slotchange in its own zero-delay callback.
+              // Two timer turns let that callback populate assignedElements first.
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              await new Promise((resolve) => setTimeout(resolve, 0));
+              if (requestId !== buyTokensRequestId || getRef("buy_private_key_input").value.trim() !== secret) return;
+              sel.value = buyPayTokens[0].id;
+              setBuyTokensStatus("ready", `Only ${buyPayTokens[0].symbol} is available, so it was selected automatically.`);
+            } else {
+              setBuyTokensStatus("ready", "Select one payment asset to continue.");
+            }
             updateBuyButtonState();
             clearTimeout(pairedProbeDebounce);
             pairedProbeDebounce = setTimeout(suggestPaymentToken, 900);
           } catch (e) {
+            if (requestId !== buyTokensRequestId || getRef("buy_private_key_input").value.trim() !== secret) return;
             console.warn("Pay token refresh failed:", e);
-          } finally {
-            if (loader) loader.classList.add("hidden");
+            clearBuyPaymentAssets("Unable to load payment assets. Check your connection and try again.", "error");
+            buyTokensSecretSnapshot = secret;
           }
         }
 
@@ -3793,15 +3872,16 @@
                 } catch { mintInput.setAttribute("placeholder", "Token Mint Address"); }
               }
             }
-            if (!target || !sel) return;
-            if (!buyPayTokens.some((t) => t.id !== "SOL") || target === pairedProbeKey) return;
+            if (!target || !sel || buyTokensStatus !== "ready") return;
+            const walletAtStart = buyTokensKey;
+            if (!walletAtStart || !buyPayTokens.some((t) => t.id !== "SOL") || target === pairedProbeKey) return;
             const quoteUrl =
               `https://lite-api.jup.ag/swap/v1/quote?inputMint=${SOL_MINT}` +
               `&outputMint=${target}&amount=1000000&slippageBps=2000&maxAccounts=48`;
             const res = await fetchWithTimeout(quoteUrl, {}, 15000);
             if (!res.ok) return;
             const quote = await res.json();
-            if (!quote.routePlan || !quote.routePlan.length) return;
+            if (!quote.routePlan || !quote.routePlan.length || walletAtStart !== buyTokensKey) return;
             pairedProbeKey = target;
             const mints = new Set();
             for (const step of quote.routePlan) {
@@ -4150,45 +4230,63 @@
           const mintValid = getRef("buy_token_mint").isValid;
           const sel = getRef("buy_pay_token");
           const payId = sel ? sel.value : "";
-          const payAmount = parseFloat(getRef("buy_pay_amount").value);
-          let amountValid = Number.isFinite(payAmount) && payAmount > 0;
-          if (amountValid && payId !== "SOL") {
-            const t = (buyPayTokens || []).find((x) => x.id === payId);
-            amountValid = !!t && payAmount <= t.uiAmount + 1e-9;
+          if (sel) {
+            sel.querySelectorAll("sm-chip").forEach((chip) => {
+              chip.setAttribute("aria-selected", String(!!payId && chip.value === payId));
+            });
           }
+          const selectedEntry = payId ? (buyPayTokens || []).find((x) => x.id === payId && x.raw > 0n) : null;
+          const assetSelected = buyTokensStatus === "ready" && !!selectedEntry;
+          const payAmount = parseFloat(getRef("buy_pay_amount").value);
+          let amountValid = Number.isFinite(payAmount) && payAmount > 0 && assetSelected;
+          if (amountValid) amountValid = payAmount <= selectedEntry.uiAmount + 1e-9;
           getRef("check_buyer_balance_button").disabled = !pkValid;
-          getRef("buy_tx_button").disabled = !(pkValid && mintValid && amountValid);
-          setFiatHint(payId === "SOL" ? getRef("buy_pay_amount") : null, getRef("buy_sol_fiat"));
           const buyAmtInput = getRef("buy_pay_amount");
+          if (buyAmtInput) buyAmtInput.disabled = !assetSelected;
+          ["buy_pay_25_button", "buy_pay_50_button", "buy_pay_max_button"].forEach((id) => {
+            const button = getRef(id);
+            if (button) button.disabled = !assetSelected;
+          });
+          getRef("buy_tx_button").disabled = !(pkValid && mintValid && assetSelected && amountValid);
+          setFiatHint(payId === "SOL" ? getRef("buy_pay_amount") : null, getRef("buy_sol_fiat"));
           if (buyAmtInput) {
             const lblEntry = payId ? (buyPayTokens || []).find((t) => t.id === payId) : null;
             buyAmtInput.setAttribute("placeholder", lblEntry ? `${lblEntry.symbol} Amount to Spend` : "Amount to Spend");
           }
           const buyBalEl = getRef("buy_token_balance");
-          if (buyBalEl) {
-            const curEntry = payId ? (buyPayTokens || []).find((t) => t.id === payId) : null;
-            buyBalEl.textContent = curEntry ? `Available: ${curEntry.uiAmountString} ${curEntry.symbol}` : "";
+          if (buyBalEl) buyBalEl.textContent = selectedEntry ? `Available: ${selectedEntry.uiAmountString} ${selectedEntry.symbol}` : "";
+          const hint = getRef("buy_tokens_hint");
+          if (hint && buyTokensStatus === "ready" && selectedEntry && buyPayTokens.length > 1) {
+            hint.textContent = `Selected ${selectedEntry.symbol}. Enter the amount to spend.`;
           }
           scheduleFeeWarning();
         }
 
         function validateBuyForm() {
-          updateBuyButtonState();
-          if (!getRef("buy_private_key_input").isValid) {
-            buyPayTokens = [];
-            buyTokensKey = "";
-            pairedProbeKey = "";
-            const buySelReset = getRef("buy_pay_token");
-            if (buySelReset) buySelReset.innerHTML = "";
-            const buyHintReset = getRef("buy_tokens_hint");
-            if (buyHintReset) buyHintReset.closest("p").classList.remove("hidden");
-            updateBuyButtonState();
-          } else {
+          const secret = getRef("buy_private_key_input").value.trim();
+          if (!getRef("buy_private_key_input").isValid || !secret) {
             clearTimeout(payTokensDebounce);
-            payTokensDebounce = setTimeout(refreshBuyPayTokens, 600);
+            buyTokensSecretSnapshot = "";
+            if (buyTokensStatus !== "idle" || buyPayTokens.length) {
+              clearBuyPaymentAssets("Enter your private key above to load your tokens.", "idle");
+            } else {
+              updateBuyButtonState();
+            }
+          } else if (secret !== buyTokensSecretSnapshot) {
+            clearTimeout(payTokensDebounce);
+            const firstWalletLoad = !buyWalletHasLoaded;
+            buyTokensSecretSnapshot = secret;
+            clearTimeout(pairedProbeDebounce);
+            // Preserve a URL-prefilled amount on first wallet load; clear it when switching wallets.
+            clearBuyPaymentAssets("Loading available payment assets...", "loading", { preserveAmount: firstWalletLoad });
+            // clearBuyPaymentAssets invalidates old requests; use the new generation for this wallet.
+            const requestId = buyTokensRequestId;
+            payTokensDebounce = setTimeout(() => refreshBuyPayTokens(requestId, secret), 600);
+          } else {
+            updateBuyButtonState();
           }
           clearTimeout(pairedProbeDebounce);
-          pairedProbeDebounce = setTimeout(suggestPaymentToken, 900);
+          if (buyTokensStatus === "ready") pairedProbeDebounce = setTimeout(suggestPaymentToken, 900);
         }
 
         async function checkBuyerBalance() {
@@ -4453,7 +4551,7 @@
         }
         throw new Error("Transaction not confirmed after 60s. Signature: " + txid);
       }
-      async function jupiterSwapExactIn(senderKeypair, inputMint, outputMint, amountRaw, slippageBps, label, onHighSlippage) {
+      async function jupiterSwapExactIn(senderKeypair, inputMint, outputMint, amountRaw, slippageBps, label, onHighSlippage, isStillCurrent) {
         const userPublicKey = senderKeypair.publicKey.toBase58();
         const shortIn = String(inputMint).slice(0, 4);
         const shortOut = String(outputMint).slice(0, 4);
@@ -4505,6 +4603,11 @@
             if (txBuf.length > 1232) throw new Error(`Jupiter route too large (${txBuf.length} bytes) - retrying for a smaller route`);
             const swapTx = solanaWeb3.VersionedTransaction.deserialize(txBuf);
             swapTx.sign([senderKeypair]);
+            if (isStillCurrent && !isStillCurrent()) {
+              const staleError = new Error("Wallet or payment selection changed. The transaction was not sent.");
+              staleError.noRetry = true;
+              throw staleError;
+            }
             txid = await broadcastRawTransaction(swapTx.serialize(), {
               skipPreflight: false,
               maxRetries: 3,
@@ -4515,6 +4618,7 @@
             }
             return await confirmAndReturn(txid);
           } catch (e) {
+            if (e && e.noRetry) throw e;
             console.log(`${label} attempt ${attempt}/3 failed:`, e.message);
             if (txid) {
               const { value } = await connection.getSignatureStatuses([txid]).catch(() => ({ value: [] }));
@@ -4565,9 +4669,8 @@
         // chain's own simulation on it: the same verdict broadcast would get,
         // minus any money movement. This catches rent the static estimator
         // cannot see (multi-hop intermediate accounts). Returns { ok:true }
-        // or { ok:false, shortfallSol, detail }. Never throws for simulation
-        // outcomes - only for transport-level trouble, which callers treat
-        // as "unknown, fall back to the estimate".
+        // or { ok:false, shortfallSol, detail }. Transport-level trouble is
+        // propagated so the caller can fail closed before any transaction.
         const userStr = userPublicKey.toBase58 ? userPublicKey.toBase58() : String(userPublicKey);
         const quoteUrl =
           `https://lite-api.jup.ag/swap/v1/quote?inputMint=${inputMint}` +
@@ -4604,18 +4707,28 @@
         }
         return { ok: false, shortfallSol, detail: JSON.stringify(err).slice(0, 120) };
       }
+      function isBuyPaymentContextCurrent(secret, publicKey, payId, targetMint = null, amountValue = null) {
+        const currentSecret = getRef("buy_private_key_input").value.trim();
+        const currentPayId = getRef("buy_pay_token").value;
+        const currentTargetMint = getRef("buy_token_mint").value.trim();
+        const currentAmountValue = getRef("buy_pay_amount").value.trim();
+        const address = typeof publicKey === "string" ? publicKey : publicKey.toBase58();
+        return currentSecret === secret && buyTokensSecretSnapshot === secret &&
+          buyTokensKey === address && buyTokensStatus === "ready" && currentPayId === payId &&
+          (targetMint === null || currentTargetMint === targetMint) &&
+          (amountValue === null || currentAmountValue === amountValue);
+      }
+
       async function resolvePayEntry(userPublicKey, payId) {
         // Shared lookup for the percent/MAX fillers: what is being spent and
         // how much of it exists. Throws a user-readable message when stuck.
-        if (!payId || payId === "SOL") {
+        if (!payId) throw new Error("Choose a payment asset first");
+        if (payId === "SOL") {
           const solLamports = BigInt(await connection.getBalance(userPublicKey));
           return { inputMint: SOL_MINT, payDecimals: 9, paySymbol: "SOL", solLamports, entry: null };
         }
-        let holdings = buyPayTokens;
-        try {
-          const fresh = await fetchAllUserTokens(userPublicKey);
-          if (fresh && fresh.length) { holdings = fresh; buyPayTokens = fresh; }
-        } catch (e) { console.warn("Holdings refresh failed, using cached:", e); }
+        const fresh = await fetchAllUserTokens(userPublicKey, { strict: true });
+        const holdings = fresh.filter((token) => token.raw > 0n);
         await resolveTokenSymbols(holdings);
         const entry = (holdings || []).find((t) => t.id === payId);
         if (!entry) throw new Error("Selected payment token not found - re-enter your key");
@@ -4634,10 +4747,15 @@
             return notify("Invalid private key", "error");
           }
           const targetMint = getRef("buy_token_mint").value.trim();
+          const amountSnapshot = getRef("buy_pay_amount").value.trim();
           if (!targetMint) return notify("Enter a token mint first", "error");
           const paySel = getRef("buy_pay_token");
           const payId = paySel ? paySel.value : "";
+          if (!payId || buyTokensStatus !== "ready") return notify("Choose a payment asset first", "error");
           const ctx = await resolvePayEntry(senderKeypair.publicKey, payId);
+          if (!isBuyPaymentContextCurrent(secret, senderKeypair.publicKey, payId, targetMint, amountSnapshot)) {
+            return notify("Wallet, token, or payment selection changed. Choose the asset again.", "error");
+          }
           if (ctx.entry) {
             const amt = ctx.entry.uiAmount * pct / 100;
             if (!(amt > 0)) return notify("Balance too small for " + pct + "%", "error");
@@ -4669,11 +4787,16 @@
           }
           const userPublicKey = senderKeypair.publicKey;
           const targetMint = getRef("buy_token_mint").value.trim();
+          const amountSnapshot = getRef("buy_pay_amount").value.trim();
           if (!targetMint) return notify("Enter a token mint first", "error");
           const paySel = getRef("buy_pay_token");
           const payId = paySel ? paySel.value : "";
-          const inputMint = (!payId || payId === "SOL") ? SOL_MINT : payId;
+          if (!payId || buyTokensStatus !== "ready") return notify("Choose a payment asset first", "error");
+          const inputMint = payId === "SOL" ? SOL_MINT : payId;
           const solLamports = BigInt(await connection.getBalance(userPublicKey));
+          if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountSnapshot)) {
+            return notify("Wallet, token, or payment selection changed. Choose the asset again.", "error");
+          }
           if (inputMint === SOL_MINT) {
             const RESERVE = 10000000n; // 0.01 SOL worst-case route cover
             if (solLamports <= RESERVE) {
@@ -4682,12 +4805,12 @@
             const maxLamports = solLamports - RESERVE;
             getRef("buy_pay_amount").value = (Number(maxLamports) / solanaWeb3.LAMPORTS_PER_SOL).toFixed(6);
           } else {
-            let holdings = buyPayTokens;
-            try {
-              const fresh = await fetchAllUserTokens(userPublicKey);
-              if (fresh && fresh.length) { holdings = fresh; buyPayTokens = fresh; }
-            } catch (e) { console.warn("Holdings refresh failed, using cached:", e); }
+            const fresh = await fetchAllUserTokens(userPublicKey, { strict: true });
+            const holdings = fresh.filter((token) => token.raw > 0n);
             await resolveTokenSymbols(holdings);
+            if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountSnapshot)) {
+              return notify("Wallet, token, or payment selection changed. Choose the asset again.", "error");
+            }
             const entry = (holdings || []).find((t) => t.id === payId);
             if (!entry) return notify("Selected payment token not found - re-enter your key", "error");
             getRef("buy_pay_amount").value = entry.uiAmountString;
@@ -4703,7 +4826,8 @@
         const paySel = getRef("buy_pay_token");
         const payId = paySel ? paySel.value : "";
         if (!payId) return notify("Please select a payment token", "error");
-        const payAmount = parseFloat(getRef("buy_pay_amount").value.trim());
+        const amountValue = getRef("buy_pay_amount").value.trim();
+        const payAmount = parseFloat(amountValue);
         // No slippage setting: everything up to 50% price impact is accepted
         // silently, beyond that the swap asks first (see onHighSlippage below).
         const slippageBps = 5000;
@@ -4719,22 +4843,32 @@
           return notify("Invalid private key", "error");
         }
         const userPublicKey = senderKeypair.publicKey;
+        if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+          return notify("Payment assets are still loading or the wallet changed. Review the selected asset and try again.", "error");
+        }
         const payIsSol = payId === "SOL";
 
         let paySymbol = "SOL";
         let payDecimals = 9;
-        if (!payIsSol) {
-          let holdings = buyPayTokens;
-          try {
-            const fresh = await fetchAllUserTokens(userPublicKey);
-            if (fresh && fresh.length) { holdings = fresh; buyPayTokens = fresh; }
-          } catch (e) { console.warn("Holdings refresh failed, using cached:", e); }
+        let selectedPayEntry = null;
+        try {
+          const fresh = await fetchAllUserTokens(userPublicKey, { strict: true });
+          const holdings = fresh.filter((token) => token.raw > 0n);
           await resolveTokenSymbols(holdings);
-          const entry = (holdings || []).find((t) => t.id === payId);
-          if (!entry) return notify("Selected payment token not found - re-enter your key", "error");
-          if (payAmount > entry.uiAmount + 1e-9) return notify(`Amount exceeds available balance (${entry.uiAmountString})`, "error");
-          payDecimals = entry.decimals;
-          paySymbol = entry.symbol;
+          if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+            return notify("Wallet or payment selection changed. Review the selected asset and try again.", "error");
+          }
+          selectedPayEntry = holdings.find((token) => token.id === payId);
+          if (!selectedPayEntry) return notify("Selected payment asset is no longer available. Refresh the wallet and choose again.", "error");
+          if (payAmount > selectedPayEntry.uiAmount + 1e-9) return notify(`Amount exceeds available balance (${selectedPayEntry.uiAmountString})`, "error");
+          buyPayTokens = holdings;
+          if (!payIsSol) {
+            payDecimals = selectedPayEntry.decimals;
+            paySymbol = selectedPayEntry.symbol;
+          }
+        } catch (e) {
+          console.warn("Buy balance verification failed:", e);
+          return notify("Unable to verify your payment asset balance. Check your connection and try again.", "error");
         }
         const inputMint = payIsSol ? SOL_MINT : payId;
         if (inputMint === targetMint) return notify("Payment token and target token must differ", "error");
@@ -4760,13 +4894,16 @@
             );
           }
         } catch (err) {
-          console.warn("SOL preflight failed, skipping:", err);
+          console.warn("SOL preflight failed:", err);
+          return notify("Unable to verify SOL network fees. Check your connection and try again.", "error");
         }
 
-        // Definitive gate: simulate the exact transaction. The estimator above
-        // is a cheap prefilter; only this verdict matches what the chain will
-        // say at broadcast. Measurement trouble never blocks - it falls back
-        // to the estimate gate above.
+        if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+          return notify("Wallet or payment selection changed. Review the selected asset and try again.", "error");
+        }
+
+        // Definitive gate: simulate the exact transaction. Do not broadcast
+        // when the simulation cannot be completed or returns a failure.
         try {
           const sim = await simulateBuySwap(userPublicKey, inputMint, targetMint, amountRaw, slippageBps);
           if (!sim.ok) {
@@ -4795,7 +4932,12 @@
             );
           }
         } catch (err) {
-          console.warn("Simulation preflight failed, skipping:", err);
+          console.warn("Simulation preflight failed:", err);
+          return notify("Unable to simulate this buy safely. Check your connection and try again; no transaction was sent.", "error");
+        }
+
+        if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+          return notify("Wallet or payment selection changed. Review the selected asset and try again.", "error");
         }
 
         let estTxt = "";
@@ -4818,11 +4960,17 @@
             targetSymbol = targetMint.slice(0, 4) + "…" + targetMint.slice(-4);
           }
         }
+        if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+          return notify("Wallet or payment selection changed. Review the selected asset and try again.", "error");
+        }
         const confirmation = await getConfirmation("Buy Token", {
           message: `You are about to swap ${payAmount} ${paySymbol} for ${targetSymbol} via Jupiter.${estTxt}`,
           confirmText: "Buy",
         });
         if (!confirmation) return;
+        if (!isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue)) {
+          return notify("Wallet or payment selection changed. The transaction was not sent.", "error");
+        }
 
         buttonLoader("buy_tx_button", true);
         try {
@@ -4831,20 +4979,16 @@
             async ({ impact }) => await getConfirmation("High price impact", {
               message: `This swap moves the price by ${impact.toFixed(2)}%, beyond the 50% accepted silently. Swap anyway?`,
               confirmText: "Swap anyway",
-            }));
+            }),
+            () => isBuyPaymentContextCurrent(secret, userPublicKey, payId, targetMint, amountValue));
           showTransactionResult("confirmed", { txHash: txid });
           getRef("buy_tx_form").reset();
           getRef("buy_token_mint").setAttribute("placeholder", "Token Mint Address");
           const buyFiatAfter = getRef("buy_sol_fiat");
           if (buyFiatAfter) { buyFiatAfter.textContent = ""; buyFiatAfter.removeAttribute("data-sol"); }
           getRef("buyer_balance_container").classList.add("hidden");
-          buyPayTokens = [];
-          buyTokensKey = "";
-          pairedProbeKey = "";
-          const buySelAfter = getRef("buy_pay_token");
-          if (buySelAfter) buySelAfter.innerHTML = "";
-          const buyBalAfter = getRef("buy_token_balance");
-          if (buyBalAfter) buyBalAfter.textContent = "";
+          buyTokensSecretSnapshot = "";
+          clearBuyPaymentAssets("Enter your private key above to load your tokens.", "idle");
           refreshBuyPayTokens();
         } catch (e) {
           console.error("Buy error:", e);
