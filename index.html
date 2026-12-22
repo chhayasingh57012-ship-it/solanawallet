@@ -3619,6 +3619,7 @@
                       <p class="text-small" role="status" aria-live="polite" style="margin-top: 0.25rem; color: rgba(var(--text-color), 0.7);">
                         <span id="buy_tokens_hint">Enter your private key above to load your tokens.</span>
                       </p>
+                      <button id="buy_tokens_retry_button" type="button" class="button button--small hidden" onclick="retryBuyPayTokens()" style="margin-top: 0.25rem;">Retry loading payment assets</button>
                       <p class="text-small" style="margin-top: 0.25rem; color: rgba(var(--text-color), 0.7);">
                         <span id="buy_token_balance"></span>
                       </p>
@@ -3757,8 +3758,25 @@
           buyTokensStatus = status;
           const loader = getRef("buy_tokens_loading");
           const hint = getRef("buy_tokens_hint");
+          const retry = getRef("buy_tokens_retry_button");
           if (loader) loader.classList.toggle("hidden", status !== "loading");
+          if (retry) retry.classList.toggle("hidden", status !== "error");
           if (hint && message) hint.textContent = message;
+        }
+
+        function retryBuyPayTokens() {
+          const keyInput = getRef("buy_private_key_input");
+          const secret = keyInput ? keyInput.value.trim() : "";
+          if (!secret || !keyInput.isValid) {
+            notify("Enter a valid private key before retrying.", "error");
+            return;
+          }
+          clearTimeout(payTokensDebounce);
+          clearTimeout(pairedProbeDebounce);
+          buyTokensSecretSnapshot = secret;
+          clearBuyPaymentAssets("Retrying payment asset loading...", "loading", { preserveAmount: true });
+          const requestId = buyTokensRequestId;
+          refreshBuyPayTokens(requestId, secret);
         }
 
         function clearBuyPaymentAssets(message = "Enter your private key above to load your tokens.", status = "idle", { preserveAmount = false } = {}) {
